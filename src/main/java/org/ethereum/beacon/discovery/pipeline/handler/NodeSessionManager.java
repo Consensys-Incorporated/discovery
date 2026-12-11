@@ -146,103 +146,147 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
     return getRemoteSocketAddress(envelope)
         .map(
             remoteSocketAddress -> {
-              SessionKey sessionKey =
+              final SessionKey sessionKey =
                   new SessionKey(sessionLookup.getNodeId(), remoteSocketAddress);
               // The remote node opened the exchange if the packet came in from the network
               final boolean openedByRemote = envelope.get(Field.REMOTE_SENDER) != null;
-              expireOldPendingSessions();
 
-              NodeSession context = recentSessions.get(sessionKey);
-              if (context == null) {
-                context =
-                    recentSessions.computeIfAbsent(
-                        sessionKey,
-                        existingSessionKey ->
-                            createNodeSession(existingSessionKey, sessionLookup.getNodeRecord()));
-                if (openedByRemote) {
-                  trackPendingSession(sessionKey);
-                }
-              }
+              // A session that has waited too long goes before the lookup resolves, so that a
+              // packet is never answered on one
+              enforceHandshakeWaitLimits();
 
-              if (!openedByRemote || context.isAuthenticated()) {
-                // In use by us, or handshake complete: the session follows the normal lifecycle
-                stopTrackingPendingSession(sessionKey);
-              }
-              if (!isPendingSession(sessionKey)) {
-                sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
-              }
+              // Finding the session and deciding whether it is waiting for a handshake happen in
+              // one step, so a lookup on another thread cannot land between them and leave the
+              // session both in use and waiting. Nothing here may touch another key: completing a
+              // session does, so the limits are enforced around it rather than within it.
+              final NodeSession context =
+                  recentSessions.compute(
+                      sessionKey,
+                      (key, existing) -> {
+                        if (existing == null) {
+                          if (openedByRemote) {
+                            markWaitingForHandshake(key);
+                          } else {
+                            scheduleExpiry(key);
+                          }
+                          return createNodeSession(key, sessionLookup.getNodeRecord());
+                        }
+                        if (!openedByRemote || existing.isAuthenticated()) {
+                          // In use by us, or handshake complete: the normal lifecycle applies
+                          stopWaitingForHandshake(key);
+                          scheduleExpiry(key);
+                        }
+                        return existing;
+                      });
+
+              // Again, now that this session may have joined those waiting, for the cap
+              enforceHandshakeWaitLimits();
               return context;
             });
   }
 
   /**
-   * Records a session a remote node has just opened. Until its handshake completes it is kept for
-   * at most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, and when more than {@link
-   * #MAX_PENDING_SESSIONS} are waiting the oldest give way. Both limits count from when the session
-   * was opened, so further packets do not extend them.
+   * Records that a session a remote node opened is waiting for its handshake. It is kept for at
+   * most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, and at most {@link #MAX_PENDING_SESSIONS} may
+   * wait at once. Both limits count from when the session was opened, so further packets from the
+   * remote node do not extend them.
    */
-  private void trackPendingSession(final SessionKey sessionKey) {
-    final List<SessionKey> displaced = new ArrayList<>();
+  private void markWaitingForHandshake(final SessionKey sessionKey) {
     synchronized (pendingSessions) {
       pendingSessions.putIfAbsent(sessionKey, nanoTime.getAsLong());
-      final Iterator<SessionKey> oldestFirst = pendingSessions.keySet().iterator();
-      while (pendingSessions.size() > MAX_PENDING_SESSIONS) {
-        displaced.add(oldestFirst.next());
-        oldestFirst.remove();
-      }
-    }
-    displaced.forEach(this::completePendingSession);
-  }
-
-  private void expireOldPendingSessions() {
-    final long oldestAllowed =
-        nanoTime.getAsLong() - TimeUnit.SECONDS.toNanos(PENDING_SESSION_TIMEOUT_SECONDS);
-    List<SessionKey> expired = null;
-    synchronized (pendingSessions) {
-      final Iterator<Map.Entry<SessionKey, Long>> oldestFirst =
-          pendingSessions.entrySet().iterator();
-      while (oldestFirst.hasNext()) {
-        final Map.Entry<SessionKey, Long> entry = oldestFirst.next();
-        if (entry.getValue() - oldestAllowed > 0) {
-          break;
-        }
-        if (expired == null) {
-          expired = new ArrayList<>();
-        }
-        expired.add(entry.getKey());
-        oldestFirst.remove();
-      }
-    }
-    if (expired != null) {
-      expired.forEach(this::completePendingSession);
     }
   }
 
-  /** Called for a session that is no longer pending: keep it if its handshake completed. */
-  private void completePendingSession(final SessionKey sessionKey) {
-    final NodeSession session = recentSessions.get(sessionKey);
-    if (session != null && session.isAuthenticated()) {
-      sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
-    } else {
-      deleteSession(sessionKey);
-    }
-  }
-
-  private boolean isPendingSession(final SessionKey sessionKey) {
-    synchronized (pendingSessions) {
-      return pendingSessions.containsKey(sessionKey);
-    }
-  }
-
-  private void stopTrackingPendingSession(final SessionKey sessionKey) {
+  private void stopWaitingForHandshake(final SessionKey sessionKey) {
     synchronized (pendingSessions) {
       pendingSessions.remove(sessionKey);
     }
   }
 
+  private void scheduleExpiry(final SessionKey sessionKey) {
+    sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
+  }
+
+  /**
+   * Finishes the wait of any session that has waited too long for its handshake, and of the oldest
+   * waiting sessions while there are more than {@link #MAX_PENDING_SESSIONS}.
+   */
+  private void enforceHandshakeWaitLimits() {
+    final long oldestAllowed =
+        nanoTime.getAsLong() - TimeUnit.SECONDS.toNanos(PENDING_SESSION_TIMEOUT_SECONDS);
+    final List<SessionKey> finished = new ArrayList<>();
+    synchronized (pendingSessions) {
+      final Iterator<Map.Entry<SessionKey, Long>> oldestFirst =
+          pendingSessions.entrySet().iterator();
+      while (oldestFirst.hasNext()) {
+        final Map.Entry<SessionKey, Long> entry = oldestFirst.next();
+        final boolean waitedTooLong = entry.getValue() - oldestAllowed <= 0;
+        if (!waitedTooLong && pendingSessions.size() <= MAX_PENDING_SESSIONS) {
+          break;
+        }
+        finished.add(entry.getKey());
+        oldestFirst.remove();
+      }
+    }
+    // Outside the lock above: completing a session takes the session's own monitor
+    finished.forEach(this::finishHandshakeWait);
+  }
+
+  /**
+   * Called for a session that has stopped waiting: it is kept if its handshake completed, and
+   * dropped otherwise. The two happen in one step, holding the session's own monitor, so a
+   * handshake completing on another thread either arrives first and the session is kept, or arrives
+   * after the session has gone and finds nothing to keep.
+   */
+  private void finishHandshakeWait(final SessionKey sessionKey) {
+    final NodeSession[] dropped = new NodeSession[1];
+    recentSessions.computeIfPresent(
+        sessionKey,
+        (key, current) -> {
+          synchronized (current) {
+            if (current.isAuthenticated()) {
+              scheduleExpiry(key);
+              return current;
+            }
+            dropped[0] = current;
+            return null;
+          }
+        });
+    if (dropped[0] != null) {
+      forgetSession(sessionKey, dropped[0]);
+    }
+  }
+
+  /**
+   * Called when a session completes its handshake, so that a session a remote node opened stops
+   * waiting at that moment rather than when a later packet happens to arrive for it.
+   */
+  // Identity comparison is intentional: only this instance should stop waiting, not a replacement
+  // that could compare equal.
+  @SuppressWarnings({"ReferenceEquality", "ReferenceComparison"})
+  public void onSessionAuthenticated(final NodeSession session) {
+    final SessionKey sessionKey = new SessionKey(session.getNodeId(), session.getRemoteAddress());
+    recentSessions.computeIfPresent(
+        sessionKey,
+        (key, current) -> {
+          if (current == session) {
+            stopWaitingForHandshake(key);
+            scheduleExpiry(key);
+          }
+          return current;
+        });
+  }
+
   @VisibleForTesting
   int getSessionCount() {
     return recentSessions.size();
+  }
+
+  @VisibleForTesting
+  int getSessionsAwaitingHandshakeCount() {
+    synchronized (pendingSessions) {
+      return pendingSessions.size();
+    }
   }
 
   public void dropSession(final NodeSession session) {
@@ -251,22 +295,29 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
     deleteSession(sessionKey);
   }
 
-  // Identity comparison on NodeSession is intentional; see the comment in the method body.
-  @SuppressWarnings({"ReferenceEquality", "ReferenceComparison"})
   private void deleteSession(final SessionKey sessionKey) {
-    stopTrackingPendingSession(sessionKey);
     final NodeSession removedSession = recentSessions.remove(sessionKey);
     if (removedSession != null) {
-      // Mark inactive to prevent registering any new nonces
-      removedSession.markInactive();
-      // Clean up ALL nonce mappings for this session. Multiple nonces may be registered when
-      // several packets were sent before the handshake completed (see onSessionLastNonceUpdate).
-      // Identity comparison is intentional: removedSession is a specific instance, and we must
-      // not match a different (e.g. replaced) session that could otherwise compare equal.
-      // A session that never sent an ordinary packet has registered none.
-      if (removedSession.hasRecentOutboundNonces()) {
-        lastNonceToSession.values().removeIf(s -> s == removedSession);
-      }
+      forgetSession(sessionKey, removedSession);
+    } else {
+      stopWaitingForHandshake(sessionKey);
+    }
+  }
+
+  /** Cleans up after a session that has been taken out of {@link #recentSessions}. */
+  // Identity comparison on NodeSession is intentional; see the comment in the method body.
+  @SuppressWarnings({"ReferenceEquality", "ReferenceComparison"})
+  private void forgetSession(final SessionKey sessionKey, final NodeSession removedSession) {
+    stopWaitingForHandshake(sessionKey);
+    // Mark inactive to prevent registering any new nonces
+    removedSession.markInactive();
+    // Clean up ALL nonce mappings for this session. Multiple nonces may be registered when
+    // several packets were sent before the handshake completed (see onSessionLastNonceUpdate).
+    // Identity comparison is intentional: removedSession is a specific instance, and we must
+    // not match a different (e.g. replaced) session that could otherwise compare equal.
+    // A session that never sent an ordinary packet has registered none.
+    if (removedSession.hasRecentOutboundNonces()) {
+      lastNonceToSession.values().removeIf(s -> s == removedSession);
     }
   }
 

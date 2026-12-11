@@ -197,6 +197,20 @@ class NodeSessionManagerTest {
   }
 
   @Test
+  public void shouldStopWaitingForTheHandshakeAsSoonAsItCompletes() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForIncomingMessage(NODE_ID, remote);
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isEqualTo(1);
+
+    session.setState(SessionState.AUTHENTICATED);
+
+    // No further packet, and no lookup for another session, is needed for this to take effect
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isZero();
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+  }
+
+  @Test
   public void shouldKeepSessionOpenedByRemoteOnceHandshakeCompletes() {
     final InetSocketAddress remote = new InetSocketAddress(9000);
     final NodeSession session = lookupSessionForIncomingMessage(NODE_ID, remote);

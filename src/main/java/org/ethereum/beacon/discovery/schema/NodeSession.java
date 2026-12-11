@@ -539,10 +539,20 @@ public class NodeSession {
     return state;
   }
 
-  public synchronized void setState(final SessionState newStatus) {
-    LOG.trace(
-        () -> String.format("Switching status of node %s from %s to %s", nodeId, state, newStatus));
-    this.state = newStatus;
+  public void setState(final SessionState newStatus) {
+    final boolean handshakeCompleted;
+    synchronized (this) {
+      LOG.trace(
+          () ->
+              String.format("Switching status of node %s from %s to %s", nodeId, state, newStatus));
+      handshakeCompleted = newStatus == SessionState.AUTHENTICATED && state != newStatus;
+      this.state = newStatus;
+    }
+    // Outside the monitor: the manager takes its own locks, and taking them while holding this
+    // one would invert the order it uses when it reads this session's state.
+    if (handshakeCompleted) {
+      nodeSessionManager.onSessionAuthenticated(this);
+    }
   }
 
   public Signer getSigner() {
