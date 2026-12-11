@@ -7,11 +7,14 @@ package org.ethereum.beacon.discovery.pipeline.handler;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,6 +59,12 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   /** How many sessions opened by remote nodes may be waiting for their handshake at once. */
   static final int MAX_PENDING_SESSIONS = 4096;
 
+  /**
+   * How many sessions opened from one IP address (any port) may be waiting for their handshake at
+   * once, so that a flood from one address only displaces its own sessions.
+   */
+  static final int MAX_PENDING_SESSIONS_PER_IP = 16;
+
   /** How often sessions waiting for their handshake are checked for the timeout. */
   static final long PENDING_SESSION_SWEEP_INTERVAL_MILLIS = 1000;
 
@@ -79,6 +88,8 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   // follow a shorter lifecycle than the sessions in use: see markWaitingForHandshake. Guarded by
   // lock.
   private final LinkedHashMap<SessionKey, PendingSession> pendingSessions = new LinkedHashMap<>();
+  // The keys of pendingSessions grouped by remote IP address, oldest first. Guarded by lock.
+  private final Map<InetAddress, LinkedHashSet<SessionKey>> pendingSessionsByIp = new HashMap<>();
   private ScheduledFuture<?> pendingSessionSweep; // Guarded by lock
   private final LongSupplier nanoTime;
   private final Pipeline outgoingPipeline;
@@ -233,13 +244,21 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   /**
    * Records that a session a remote node opened is waiting for its handshake. It is kept for at
    * most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, checked every {@link
-   * #PENDING_SESSION_SWEEP_INTERVAL_MILLIS}, and when more than {@link #MAX_PENDING_SESSIONS} are
-   * waiting the oldest give way. Both limits count from when the session was opened, so further
-   * packets from the remote node do not extend them. Must hold lock.
+   * #PENDING_SESSION_SWEEP_INTERVAL_MILLIS}. When more than {@link #MAX_PENDING_SESSIONS_PER_IP}
+   * from its IP address, or more than {@link #MAX_PENDING_SESSIONS} in all, are waiting, the oldest
+   * give way: new sessions are never refused, since an attacker's first contact looks the same as
+   * an honest one. All limits count from when the session was opened, so further packets from the
+   * remote node do not extend them. Must hold lock.
    */
   private void markWaitingForHandshake(
       final SessionKey sessionKey, final NodeSession session, final List<NodeSession> removed) {
     pendingSessions.put(sessionKey, new PendingSession(session, nanoTime.getAsLong()));
+    final LinkedHashSet<SessionKey> sameIp =
+        pendingSessionsByIp.computeIfAbsent(sessionKey.getIpAddress(), __ -> new LinkedHashSet<>());
+    sameIp.add(sessionKey);
+    if (sameIp.size() > MAX_PENDING_SESSIONS_PER_IP) {
+      finishHandshakeWait(sameIp.iterator().next(), removed);
+    }
     if (pendingSessions.size() > MAX_PENDING_SESSIONS) {
       finishHandshakeWait(pendingSessions.keySet().iterator().next(), removed);
     }
@@ -314,7 +333,15 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
 
   /** Must hold lock. */
   private void stopWaitingForHandshake(final SessionKey sessionKey) {
-    pendingSessions.remove(sessionKey);
+    if (pendingSessions.remove(sessionKey) == null) {
+      return;
+    }
+    final InetAddress ipAddress = sessionKey.getIpAddress();
+    final LinkedHashSet<SessionKey> sameIp = pendingSessionsByIp.get(ipAddress);
+    sameIp.remove(sessionKey);
+    if (sameIp.isEmpty()) {
+      pendingSessionsByIp.remove(ipAddress);
+    }
   }
 
   /** Schedules, or postpones, the deletion of an idle session. Must hold lock. */
@@ -499,6 +526,10 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
       checkNotNull(remoteSocketAddress);
       this.nodeId = nodeId;
       this.remoteSocketAddress = remoteSocketAddress;
+    }
+
+    private InetAddress getIpAddress() {
+      return remoteSocketAddress.getAddress();
     }
 
     @Override

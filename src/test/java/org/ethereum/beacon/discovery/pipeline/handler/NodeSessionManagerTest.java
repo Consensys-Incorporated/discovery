@@ -14,6 +14,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
@@ -303,6 +304,76 @@ class NodeSessionManagerTest {
   }
 
   @Test
+  public void shouldLimitPendingSessionsFromOneIpAddress() {
+    final InetSocketAddress attacker = new InetSocketAddress("192.0.2.1", 30303);
+    final InetSocketAddress honestPeer = new InetSocketAddress("192.0.2.2", 30303);
+    NodeSession honestSession = null;
+    int maxSessionCount = 0;
+    for (int i = 0; i < 100_000; i++) {
+      if (i == 50_000) {
+        honestSession = lookupSessionForIncomingMessage(NODE_ID, honestPeer);
+      }
+      lookupSessionForIncomingMessage(Bytes.ofUnsignedInt(i), attacker);
+      maxSessionCount = Math.max(maxSessionCount, handler.getSessionCount());
+      if (i % 100 == 0) {
+        // The flood takes about one second
+        advanceTimeByMillis(1);
+      }
+    }
+
+    assertThat(maxSessionCount)
+        .isLessThanOrEqualTo(NodeSessionManager.MAX_PENDING_SESSIONS_PER_IP + 1);
+    assertThat(handler.getSessionCount())
+        .isEqualTo(NodeSessionManager.MAX_PENDING_SESSIONS_PER_IP + 1);
+    // The flood from another address did not displace the honest peer's session
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, honestPeer)).isSameAs(honestSession);
+    assertAllSessionsExpireWhenIdle();
+  }
+
+  @Test
+  public void shouldKeepAuthenticatedSessionDisplacedByLimitPerIpAddress() {
+    final InetSocketAddress remote = new InetSocketAddress("192.0.2.1", 30303);
+    final NodeSession authenticated = lookupSessionForIncomingMessage(NODE_ID, remote);
+    authenticated.setState(SessionState.AUTHENTICATED);
+
+    for (int i = 0; i < NodeSessionManager.MAX_PENDING_SESSIONS_PER_IP * 2; i++) {
+      lookupSessionForIncomingMessage(Bytes.ofUnsignedInt(i), remote);
+    }
+
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(authenticated);
+    assertThat(handler.getSessionsAwaitingHandshakeCount())
+        .isEqualTo(NodeSessionManager.MAX_PENDING_SESSIONS_PER_IP);
+    assertAllSessionsExpireWhenIdle();
+  }
+
+  @Test
+  public void shouldDisplaceOldestPendingSessionsFromOneIpAddressAcrossPorts() {
+    final int maxPerIp = NodeSessionManager.MAX_PENDING_SESSIONS_PER_IP;
+    final int count = maxPerIp * 3;
+    final List<NodeSession> sessions = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      // One IP address with a different port each time. Each session looks like an honest first
+      // contact: we sent a WHOAREYOU and are waiting for the handshake.
+      final NodeSession session =
+          lookupSessionForIncomingMessage(
+              Bytes.ofUnsignedInt(i), new InetSocketAddress("192.0.2.1", 10000 + i));
+      session.setState(SessionState.WHOAREYOU_SENT);
+      sessions.add(session);
+    }
+
+    assertThat(handler.getSessionCount()).isEqualTo(maxPerIp);
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isEqualTo(maxPerIp);
+    // The newest sessions stay and the oldest gave way: new contacts are never refused
+    for (int i = 0; i < count - maxPerIp; i++) {
+      assertThat(handler.getNodeSession(Bytes.ofUnsignedInt(i))).isEmpty();
+    }
+    for (int i = count - maxPerIp; i < count; i++) {
+      assertThat(handler.getNodeSession(Bytes.ofUnsignedInt(i))).containsSame(sessions.get(i));
+    }
+    assertAllSessionsExpireWhenIdle();
+  }
+
+  @Test
   public void shouldCheckPendingSessionsOnlyWhileStarted() {
     final NodeSessionManager manager = createHandler();
     final InetSocketAddress remote = new InetSocketAddress("192.0.2.1", 30303);
@@ -436,10 +507,17 @@ class NodeSessionManagerTest {
         () -> TimeUnit.MILLISECONDS.toNanos(timeController.getTime()));
   }
 
+  /** Opens sessions from distinct remote nodes, each on its own IP address. */
   private void openSessionsFromRemoteNodes(final int count) {
     for (int i = 0; i < count; i++) {
-      lookupSessionForIncomingMessage(
-          Bytes.ofUnsignedInt(i), new InetSocketAddress("192.0.2.1", 10000 + (i % 50000)));
+      final byte[] ipAddress = {10, (byte) (i >>> 16), (byte) (i >>> 8), (byte) i};
+      try {
+        lookupSessionForIncomingMessage(
+            Bytes.ofUnsignedInt(i),
+            new InetSocketAddress(InetAddress.getByAddress(ipAddress), 30303));
+      } catch (final UnknownHostException e) {
+        throw new IllegalStateException(e);
+      }
     }
   }
 
