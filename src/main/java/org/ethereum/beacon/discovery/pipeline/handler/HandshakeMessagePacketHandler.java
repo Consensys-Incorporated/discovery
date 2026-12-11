@@ -86,6 +86,17 @@ public class HandshakeMessagePacketHandler extends AbstractSkippingEnvelopeHandl
         markHandshakeAsFailed(envelope, session);
         return;
       }
+      // A record presented in the handshake is the sender's own, so it must be for the node this
+      // session is with, whether or not the session already holds a record for that node
+      if (!enr.map(r -> r.getNodeId().equals(session.getNodeId())).orElse(true)) {
+        LOG.trace(
+            "Node record presented in handshake [{}] is not for node {}, in status {}",
+            packet,
+            session.getNodeId(),
+            session.getState());
+        markHandshakeAsFailed(envelope, session);
+        return;
+      }
       final Optional<NodeRecord> nodeRecordMaybe = session.getNodeRecord().or(() -> enr);
       // Check the node record matches the ID we expect
       if (!nodeRecordMaybe.map(r -> r.getNodeId().equals(session.getNodeId())).orElse(false)) {
