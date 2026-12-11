@@ -35,4 +35,18 @@ public class NettyDiscoveryServerImplTest {
       server.stop();
     }
   }
+
+  @Test
+  void startedChannelUsesTheLibraryWriteBufferWaterMark() throws Exception {
+    final NettyDiscoveryServerImpl server =
+        new NettyDiscoveryServerImpl(new InetSocketAddress("127.0.0.1", 0), 0);
+
+    final NioDatagramChannel channel = server.start().get(10, TimeUnit.SECONDS);
+    try {
+      assertThat(channel.config().getWriteBufferHighWaterMark()).isEqualTo(1024 * 1024);
+      assertThat(channel.config().getWriteBufferLowWaterMark()).isEqualTo(512 * 1024);
+    } finally {
+      server.stop();
+    }
+  }
 }

@@ -45,15 +45,32 @@ public class NettyDiscoveryClientImpl implements DiscoveryClient {
 
   @Override
   public void send(final Bytes data, final InetSocketAddress destination) {
-    final DatagramPacket packet =
-        new DatagramPacket(Unpooled.copiedBuffer(data.toArray()), destination);
     final NioDatagramChannel channel =
         channels.get(Utils.protocolFamilyOf(destination.getAddress()));
     if (channel == null) {
       LOG.trace(
-          () -> String.format("Dropping packet %s because of IP version incompatibility", packet));
+          () ->
+              String.format(
+                  "Dropping packet to %s because of IP version incompatibility", destination));
       return;
     }
+    if (!channel.isOpen()) {
+      LOG.trace(
+          () -> String.format("Dropping packet to %s because the channel is closed", destination));
+      return;
+    }
+    if (!channel.isWritable()) {
+      // The channel's outbound buffer is above its high water mark: the socket is not keeping up.
+      // Queueing more would hold every further packet in memory until it can be sent, so drop it;
+      // the protocol already handles a packet that goes unanswered.
+      LOG.trace(
+          () ->
+              String.format(
+                  "Dropping packet to %s because the channel is not writable", destination));
+      return;
+    }
+    final DatagramPacket packet =
+        new DatagramPacket(Unpooled.copiedBuffer(data.toArray()), destination);
     LOG.trace(() -> String.format("Sending packet %s", packet));
     channel.write(packet);
     channel.flush();

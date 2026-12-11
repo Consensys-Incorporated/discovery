@@ -8,9 +8,11 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.logging.LogLevel;
@@ -29,6 +31,16 @@ public class NettyDiscoveryServerImpl implements NettyDiscoveryServer {
 
   private static final Logger LOG = LogManager.getLogger(NettyDiscoveryServerImpl.class);
   private static final int RECREATION_TIMEOUT = 5000;
+
+  /**
+   * Outbound bytes waiting to be sent at which the channel stops being writable, and below which it
+   * is writable again. While it is not writable, {@link NettyDiscoveryClientImpl} drops outgoing
+   * packets rather than queue them. Discovery packets are at most 1280 bytes, so this holds
+   * hundreds of them, far more than normal traffic queues; Netty's default of 64 KiB holds about
+   * 50.
+   */
+  static final WriteBufferWaterMark WRITE_BUFFER_WATER_MARK =
+      new WriteBufferWaterMark(512 * 1024, 1024 * 1024);
 
   private final Sinks.Many<Envelope> incomingPackets = Sinks.many().replay().latest();
   private final InetSocketAddress listenAddress;
@@ -60,6 +72,7 @@ public class NettyDiscoveryServerImpl implements NettyDiscoveryServer {
     final Bootstrap b = new Bootstrap();
     b.group(group)
         .channel(NioDatagramChannel.class)
+        .option(ChannelOption.WRITE_BUFFER_WATER_MARK, WRITE_BUFFER_WATER_MARK)
         .handler(
             new ChannelInitializer<NioDatagramChannel>() {
               @Override
@@ -67,6 +80,7 @@ public class NettyDiscoveryServerImpl implements NettyDiscoveryServer {
                 final ChannelPipeline pipeline = ch.pipeline();
                 pipeline
                     .addFirst(new LoggingHandler(LogLevel.TRACE))
+                    .addLast(new WritabilityLogger())
                     .addLast(new DatagramToEnvelope())
                     .addLast(new IncomingMessageSink(incomingPackets));
 
