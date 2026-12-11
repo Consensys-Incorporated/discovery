@@ -406,6 +406,10 @@ public class NodeSession {
     return recentOutboundNonces.contains(nonce);
   }
 
+  public synchronized boolean hasRecentOutboundNonces() {
+    return !recentOutboundNonces.isEmpty();
+  }
+
   public synchronized Optional<Bytes12> getLastOutboundNonce() {
     return lastOutboundNonce;
   }

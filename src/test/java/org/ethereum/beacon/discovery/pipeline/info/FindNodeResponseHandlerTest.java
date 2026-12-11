@@ -15,6 +15,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.net.InetSocketAddress;
 import java.util.List;
 import org.apache.tuweni.bytes.Bytes;
 import org.ethereum.beacon.discovery.AddressAccessPolicy;
@@ -67,6 +68,37 @@ class FindNodeResponseHandlerTest {
     assertThat(handler.handleResponseMessage(message, session)).isTrue();
 
     verify(session, never()).onNodeRecordReceived(nodeInfo.getNodeRecord());
+  }
+
+  @Test
+  public void shouldCheckReceivedRecordsAgainstTheAddressOfTheNodeThatSuppliedThem() {
+    final InetSocketAddress trusted = new InetSocketAddress("192.0.2.1", 9000);
+    final AddressAccessPolicy fromTrustedSourceOnly =
+        new AddressAccessPolicy() {
+          @Override
+          public boolean allow(final InetSocketAddress address) {
+            return true;
+          }
+
+          @Override
+          public boolean allow(final NodeRecord record, final InetSocketAddress source) {
+            return trusted.equals(source);
+          }
+        };
+    final NodeInfo nodeInfo = TestUtil.generateNode(9000);
+    final int distance = Functions.logDistance(PEER_ID, nodeInfo.getNodeRecord().getNodeId());
+    final List<NodeRecord> records = singletonList(nodeInfo.getNodeRecord());
+    final NodesMessage message = new NodesMessage(REQUEST_ID, records.size(), records);
+
+    when(session.getRemoteAddress()).thenReturn(new InetSocketAddress("192.0.2.2", 9000));
+    new FindNodeResponseHandler(singletonList(distance), fromTrustedSourceOnly)
+        .handleResponseMessage(message, session);
+    verify(session, never()).onNodeRecordReceived(any());
+
+    when(session.getRemoteAddress()).thenReturn(trusted);
+    new FindNodeResponseHandler(singletonList(distance), fromTrustedSourceOnly)
+        .handleResponseMessage(message, session);
+    verify(session).onNodeRecordReceived(nodeInfo.getNodeRecord());
   }
 
   @Test

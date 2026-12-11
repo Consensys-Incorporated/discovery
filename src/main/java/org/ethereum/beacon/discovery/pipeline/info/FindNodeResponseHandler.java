@@ -58,7 +58,7 @@ public class FindNodeResponseHandler implements MultiPacketResponseHandler<Nodes
     message.getNodeRecords().stream()
         .filter(this::isValid)
         .filter(record -> hasCorrectDistance(session, record))
-        .filter(addressAccessPolicy::allow)
+        .filter(record -> addressAccessPolicy.allow(record, session.getRemoteAddress()))
         .forEach(
             nodeRecord -> {
               foundNodes.add(nodeRecord);

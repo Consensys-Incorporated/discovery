@@ -9,12 +9,17 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import com.google.common.annotations.VisibleForTesting;
 import java.net.InetSocketAddress;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -41,6 +46,16 @@ import org.ethereum.beacon.discovery.util.Functions;
 public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   private static final int SESSION_CLEANUP_DELAY_SECONDS = 180;
   private static final int REQUEST_CLEANUP_DELAY_SECONDS = 60;
+
+  /**
+   * How long a session opened by a remote node may stay without a completed handshake. A handshake
+   * takes two round trips, so this is generous.
+   */
+  static final long PENDING_SESSION_TIMEOUT_SECONDS = 10;
+
+  /** How many sessions opened by remote nodes may be waiting for their handshake at once. */
+  static final int MAX_PENDING_SESSIONS = 4096;
+
   private static final Logger LOG = LogManager.getLogger(NodeSessionManager.class);
   private final LocalNodeRecordStore localNodeRecordStore;
   private final Signer signer;
@@ -48,6 +63,12 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   private final boolean ipv6BindAvailable;
   private final Map<SessionKey, NodeSession> recentSessions = new ConcurrentHashMap<>();
   private final Map<Bytes12, NodeSession> lastNonceToSession = new ConcurrentHashMap<>();
+
+  // Sessions opened by a remote node that have not completed their handshake, oldest first, with
+  // the time each was opened. They follow a shorter lifecycle than the sessions in use: see
+  // trackPendingSession. Guarded by itself.
+  private final LinkedHashMap<SessionKey, Long> pendingSessions = new LinkedHashMap<>();
+  private final LongSupplier nanoTime;
   private final Pipeline outgoingPipeline;
   private final ExpirationScheduler<SessionKey> sessionExpirationScheduler;
   private final ExpirationScheduler<Bytes> requestExpirationScheduler;
@@ -59,6 +80,26 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
       final Pipeline outgoingPipeline,
       final ExpirationSchedulerFactory expirationSchedulerFactory,
       final boolean ipv6BindAvailable) {
+    this(
+        localNodeRecordStore,
+        signer,
+        nodeBucketStorage,
+        outgoingPipeline,
+        expirationSchedulerFactory,
+        ipv6BindAvailable,
+        System::nanoTime);
+  }
+
+  @VisibleForTesting
+  NodeSessionManager(
+      final LocalNodeRecordStore localNodeRecordStore,
+      final Signer signer,
+      final KBuckets nodeBucketStorage,
+      final Pipeline outgoingPipeline,
+      final ExpirationSchedulerFactory expirationSchedulerFactory,
+      final boolean ipv6BindAvailable,
+      final LongSupplier nanoTime) {
+    this.nanoTime = nanoTime;
     this.localNodeRecordStore = localNodeRecordStore;
     this.signer = signer;
     this.nodeBucketStorage = nodeBucketStorage;
@@ -107,15 +148,101 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
             remoteSocketAddress -> {
               SessionKey sessionKey =
                   new SessionKey(sessionLookup.getNodeId(), remoteSocketAddress);
-              NodeSession context =
-                  recentSessions.computeIfAbsent(
-                      sessionKey,
-                      existingSessionKey ->
-                          createNodeSession(existingSessionKey, sessionLookup.getNodeRecord()));
+              // The remote node opened the exchange if the packet came in from the network
+              final boolean openedByRemote = envelope.get(Field.REMOTE_SENDER) != null;
+              expireOldPendingSessions();
 
-              sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
+              NodeSession context = recentSessions.get(sessionKey);
+              if (context == null) {
+                context =
+                    recentSessions.computeIfAbsent(
+                        sessionKey,
+                        existingSessionKey ->
+                            createNodeSession(existingSessionKey, sessionLookup.getNodeRecord()));
+                if (openedByRemote) {
+                  trackPendingSession(sessionKey);
+                }
+              }
+
+              if (!openedByRemote || context.isAuthenticated()) {
+                // In use by us, or handshake complete: the session follows the normal lifecycle
+                stopTrackingPendingSession(sessionKey);
+              }
+              if (!isPendingSession(sessionKey)) {
+                sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
+              }
               return context;
             });
+  }
+
+  /**
+   * Records a session a remote node has just opened. Until its handshake completes it is kept for
+   * at most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, and when more than {@link
+   * #MAX_PENDING_SESSIONS} are waiting the oldest give way. Both limits count from when the session
+   * was opened, so further packets do not extend them.
+   */
+  private void trackPendingSession(final SessionKey sessionKey) {
+    final List<SessionKey> displaced = new ArrayList<>();
+    synchronized (pendingSessions) {
+      pendingSessions.putIfAbsent(sessionKey, nanoTime.getAsLong());
+      final Iterator<SessionKey> oldestFirst = pendingSessions.keySet().iterator();
+      while (pendingSessions.size() > MAX_PENDING_SESSIONS) {
+        displaced.add(oldestFirst.next());
+        oldestFirst.remove();
+      }
+    }
+    displaced.forEach(this::completePendingSession);
+  }
+
+  private void expireOldPendingSessions() {
+    final long oldestAllowed =
+        nanoTime.getAsLong() - TimeUnit.SECONDS.toNanos(PENDING_SESSION_TIMEOUT_SECONDS);
+    List<SessionKey> expired = null;
+    synchronized (pendingSessions) {
+      final Iterator<Map.Entry<SessionKey, Long>> oldestFirst =
+          pendingSessions.entrySet().iterator();
+      while (oldestFirst.hasNext()) {
+        final Map.Entry<SessionKey, Long> entry = oldestFirst.next();
+        if (entry.getValue() - oldestAllowed > 0) {
+          break;
+        }
+        if (expired == null) {
+          expired = new ArrayList<>();
+        }
+        expired.add(entry.getKey());
+        oldestFirst.remove();
+      }
+    }
+    if (expired != null) {
+      expired.forEach(this::completePendingSession);
+    }
+  }
+
+  /** Called for a session that is no longer pending: keep it if its handshake completed. */
+  private void completePendingSession(final SessionKey sessionKey) {
+    final NodeSession session = recentSessions.get(sessionKey);
+    if (session != null && session.isAuthenticated()) {
+      sessionExpirationScheduler.put(sessionKey, () -> deleteSession(sessionKey));
+    } else {
+      deleteSession(sessionKey);
+    }
+  }
+
+  private boolean isPendingSession(final SessionKey sessionKey) {
+    synchronized (pendingSessions) {
+      return pendingSessions.containsKey(sessionKey);
+    }
+  }
+
+  private void stopTrackingPendingSession(final SessionKey sessionKey) {
+    synchronized (pendingSessions) {
+      pendingSessions.remove(sessionKey);
+    }
+  }
+
+  @VisibleForTesting
+  int getSessionCount() {
+    return recentSessions.size();
   }
 
   public void dropSession(final NodeSession session) {
@@ -127,6 +254,7 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   // Identity comparison on NodeSession is intentional; see the comment in the method body.
   @SuppressWarnings({"ReferenceEquality", "ReferenceComparison"})
   private void deleteSession(final SessionKey sessionKey) {
+    stopTrackingPendingSession(sessionKey);
     final NodeSession removedSession = recentSessions.remove(sessionKey);
     if (removedSession != null) {
       // Mark inactive to prevent registering any new nonces
@@ -135,7 +263,10 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
       // several packets were sent before the handshake completed (see onSessionLastNonceUpdate).
       // Identity comparison is intentional: removedSession is a specific instance, and we must
       // not match a different (e.g. replaced) session that could otherwise compare equal.
-      lastNonceToSession.values().removeIf(s -> s == removedSession);
+      // A session that never sent an ordinary packet has registered none.
+      if (removedSession.hasRecentOutboundNonces()) {
+        lastNonceToSession.values().removeIf(s -> s == removedSession);
+      }
     }
   }
 

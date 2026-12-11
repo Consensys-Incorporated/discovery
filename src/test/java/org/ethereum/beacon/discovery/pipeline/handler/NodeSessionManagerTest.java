@@ -11,6 +11,8 @@ import java.net.Inet6Address;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.crypto.SECP256K1.SecretKey;
 import org.apache.tuweni.units.bigints.UInt64;
@@ -27,6 +29,7 @@ import org.ethereum.beacon.discovery.schema.IdentitySchema;
 import org.ethereum.beacon.discovery.schema.NodeRecord;
 import org.ethereum.beacon.discovery.schema.NodeRecordFactory;
 import org.ethereum.beacon.discovery.schema.NodeSession;
+import org.ethereum.beacon.discovery.schema.NodeSession.SessionState;
 import org.ethereum.beacon.discovery.storage.KBuckets;
 import org.ethereum.beacon.discovery.storage.LocalNodeRecordStore;
 import org.ethereum.beacon.discovery.storage.NewAddressHandler;
@@ -45,6 +48,7 @@ class NodeSessionManagerTest {
   private final ExpirationSchedulerFactory expirationSchedulerFactory =
       new ExpirationSchedulerFactory(Executors.newSingleThreadScheduledExecutor());
   private final Pipeline outgoingPipeline = mock(Pipeline.class);
+  private final AtomicLong nanoTime = new AtomicLong();
 
   private final NodeSessionManager handler =
       new NodeSessionManager(
@@ -57,7 +61,8 @@ class NodeSessionManagerTest {
           nodeBucketStorage,
           outgoingPipeline,
           expirationSchedulerFactory,
-          false);
+          false,
+          nanoTime::get);
 
   @AfterEach
   public void tearDown() {
@@ -175,6 +180,96 @@ class NodeSessionManagerTest {
     handler.handle(envelope);
 
     assertThat(envelope.contains(Field.SESSION)).isFalse();
+  }
+
+  @Test
+  public void shouldDropSessionOpenedByRemoteWhenHandshakeDoesNotComplete() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForIncomingMessage(NODE_ID, remote);
+
+    // Further packets from the remote node do not extend the wait
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS - 1);
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    advanceTimeBySeconds(1);
+
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isNotSameAs(session);
+    assertThat(handler.getSessionCount()).isEqualTo(1);
+  }
+
+  @Test
+  public void shouldKeepSessionOpenedByRemoteOnceHandshakeCompletes() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForIncomingMessage(NODE_ID, remote);
+    session.setState(SessionState.AUTHENTICATED);
+
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote);
+
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+  }
+
+  @Test
+  public void shouldKeepSessionWeOpened() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForOutgoingMessage(remote);
+
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    openSessionsFromRemoteNodes(NodeSessionManager.MAX_PENDING_SESSIONS + 1);
+
+    assertThat(lookupSessionForOutgoingMessage(remote)).isSameAs(session);
+    // The reply to our packet finds the session we opened
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+  }
+
+  @Test
+  public void shouldKeepSessionOpenedByRemoteOnceWeUseIt() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForIncomingMessage(NODE_ID, remote);
+    assertThat(lookupSessionForOutgoingMessage(remote)).isSameAs(session);
+
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    openSessionsFromRemoteNodes(NodeSessionManager.MAX_PENDING_SESSIONS + 1);
+
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+  }
+
+  @Test
+  public void shouldLimitSessionsOpenedByRemoteNodesAwaitingHandshake() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession oldest = lookupSessionForIncomingMessage(NODE_ID, remote);
+    final NodeSession authenticated =
+        lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote);
+    authenticated.setState(SessionState.AUTHENTICATED);
+
+    openSessionsFromRemoteNodes(NodeSessionManager.MAX_PENDING_SESSIONS + 100);
+
+    // The newest pending sessions remain, plus the one whose handshake completed
+    assertThat(handler.getSessionCount()).isEqualTo(NodeSessionManager.MAX_PENDING_SESSIONS + 1);
+    assertThat(lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote))
+        .isSameAs(authenticated);
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isNotSameAs(oldest);
+  }
+
+  @Test
+  public void shouldDropAllPendingSessionsAfterTimeout() {
+    openSessionsFromRemoteNodes(100);
+    assertThat(handler.getSessionCount()).isEqualTo(100);
+
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS);
+    lookupSessionForOutgoingMessage(new InetSocketAddress(9000));
+
+    assertThat(handler.getSessionCount()).isEqualTo(1);
+  }
+
+  private void openSessionsFromRemoteNodes(final int count) {
+    for (int i = 0; i < count; i++) {
+      lookupSessionForIncomingMessage(
+          Bytes.ofUnsignedInt(i), new InetSocketAddress("192.0.2.1", 10000 + (i % 50000)));
+    }
+  }
+
+  private void advanceTimeBySeconds(final long seconds) {
+    nanoTime.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
   }
 
   private NodeSession lookupSessionForIncomingMessage(
