@@ -72,7 +72,10 @@ public class NettyDiscoveryClientImplTest {
    */
   @Test
   public void dropsWhileARealChannelIsBackedUpAndSendsAgainOnceItDrains() throws Exception {
-    try (DatagramSocket receiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+    // IPv4 explicitly: only an IPv4 channel is registered, and getLoopbackAddress() can be ::1
+    // when IPv6 addresses are preferred
+    try (DatagramSocket receiver =
+        new DatagramSocket(0, InetAddress.getByAddress(new byte[] {127, 0, 0, 1}))) {
       receiver.setSoTimeout(5_000);
       final InetSocketAddress destination =
           new InetSocketAddress(receiver.getLocalAddress(), receiver.getLocalPort());
