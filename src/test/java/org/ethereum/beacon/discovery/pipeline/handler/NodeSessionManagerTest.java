@@ -47,6 +47,7 @@ import org.ethereum.beacon.discovery.storage.NewAddressHandler;
 import org.ethereum.beacon.discovery.storage.NodeRecordListener;
 import org.ethereum.beacon.discovery.util.Functions;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class NodeSessionManagerTest {
@@ -64,8 +65,14 @@ class NodeSessionManagerTest {
 
   private final NodeSessionManager handler = createHandler();
 
+  @BeforeEach
+  public void setUp() {
+    handler.start();
+  }
+
   @AfterEach
   public void tearDown() {
+    handler.stop();
     expirationSchedulerFactory.stop();
   }
 
@@ -194,6 +201,7 @@ class NodeSessionManagerTest {
 
     assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isNotSameAs(session);
     assertThat(handler.getSessionCount()).isEqualTo(1);
+    assertAllSessionsExpireWhenIdle();
   }
 
   @Test
@@ -220,6 +228,7 @@ class NodeSessionManagerTest {
     lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote);
 
     assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    assertAllSessionsExpireWhenIdle();
   }
 
   @Test
@@ -233,6 +242,7 @@ class NodeSessionManagerTest {
     assertThat(lookupSessionForOutgoingMessage(remote)).isSameAs(session);
     // The reply to our packet finds the session we opened
     assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    assertAllSessionsExpireWhenIdle();
   }
 
   @Test
@@ -245,6 +255,7 @@ class NodeSessionManagerTest {
     openSessionsFromRemoteNodes(NodeSessionManager.MAX_PENDING_SESSIONS + 1);
 
     assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    assertAllSessionsExpireWhenIdle();
   }
 
   @Test
@@ -262,6 +273,53 @@ class NodeSessionManagerTest {
     assertThat(lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote))
         .isSameAs(authenticated);
     assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isNotSameAs(oldest);
+    assertAllSessionsExpireWhenIdle();
+  }
+
+  @Test
+  public void shouldDropPendingSessionsAfterTimeoutWithoutFurtherLookups() {
+    openSessionsFromRemoteNodes(100);
+    assertThat(handler.getSessionCount()).isEqualTo(100);
+
+    // No further packets arrive: the sessions must still go
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+
+    assertThat(handler.getSessionCount()).isZero();
+  }
+
+  @Test
+  public void shouldDropIdleSessionOpenedByRemoteAfterHandshakeCompletes() {
+    final NodeSession session =
+        lookupSessionForIncomingMessage(NODE_ID, new InetSocketAddress(9000));
+    session.setState(SessionState.AUTHENTICATED);
+
+    // No further packets arrive: the session moves to the normal lifecycle on its own
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isZero();
+    assertThat(handler.getSessionCount()).isEqualTo(1);
+
+    advanceTimeBySeconds(NodeSessionManager.SESSION_CLEANUP_DELAY_SECONDS);
+    assertThat(handler.getSessionCount()).isZero();
+  }
+
+  @Test
+  public void shouldCheckPendingSessionsOnlyWhileStarted() {
+    final NodeSessionManager manager = createHandler();
+    final InetSocketAddress remote = new InetSocketAddress("192.0.2.1", 30303);
+
+    lookupSessionForIncomingMessage(NODE_ID, remote, manager);
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    assertThat(manager.getSessionsAwaitingHandshakeCount()).isEqualTo(1);
+
+    manager.start();
+    advanceTimeByMillis(NodeSessionManager.PENDING_SESSION_SWEEP_INTERVAL_MILLIS);
+    assertThat(manager.getSessionsAwaitingHandshakeCount()).isZero();
+    assertThat(manager.getSessionCount()).isZero();
+
+    manager.stop();
+    lookupSessionForIncomingMessage(NODE_ID, remote, manager);
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    assertThat(manager.getSessionsAwaitingHandshakeCount()).isEqualTo(1);
   }
 
   @Test
@@ -385,6 +443,19 @@ class NodeSessionManagerTest {
     }
   }
 
+  /**
+   * Checks that every session is either pending or has its expiry scheduled: with no further
+   * lookups, all of them must be gone once both lifecycles have run their course.
+   */
+  private void assertAllSessionsExpireWhenIdle() {
+    advanceTimeBySeconds(
+        NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS
+            + NodeSessionManager.SESSION_CLEANUP_DELAY_SECONDS
+            + 1);
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isZero();
+    assertThat(handler.getSessionCount()).isZero();
+  }
+
   private void advanceTimeBySeconds(final long seconds) {
     advanceTimeByMillis(TimeUnit.SECONDS.toMillis(seconds));
   }
@@ -401,10 +472,15 @@ class NodeSessionManagerTest {
 
   private NodeSession lookupSessionForIncomingMessage(
       final Bytes nodeId, final InetSocketAddress remoteSender) {
+    return lookupSessionForIncomingMessage(nodeId, remoteSender, handler);
+  }
+
+  private NodeSession lookupSessionForIncomingMessage(
+      final Bytes nodeId, final InetSocketAddress remoteSender, final NodeSessionManager manager) {
     final Envelope envelope = new Envelope();
     envelope.put(Field.SESSION_LOOKUP, new SessionLookup(nodeId));
     envelope.put(Field.REMOTE_SENDER, remoteSender);
-    handler.handle(envelope);
+    manager.handle(envelope);
 
     return envelope.get(Field.SESSION);
   }

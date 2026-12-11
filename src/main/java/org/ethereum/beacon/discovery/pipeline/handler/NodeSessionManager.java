@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
@@ -55,6 +56,9 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   /** How many sessions opened by remote nodes may be waiting for their handshake at once. */
   static final int MAX_PENDING_SESSIONS = 4096;
 
+  /** How often sessions waiting for their handshake are checked for the timeout. */
+  static final long PENDING_SESSION_SWEEP_INTERVAL_MILLIS = 1000;
+
   private static final Logger LOG = LogManager.getLogger(NodeSessionManager.class);
   private final LocalNodeRecordStore localNodeRecordStore;
   private final Signer signer;
@@ -75,8 +79,10 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   // follow a shorter lifecycle than the sessions in use: see markWaitingForHandshake. Guarded by
   // lock.
   private final LinkedHashMap<SessionKey, PendingSession> pendingSessions = new LinkedHashMap<>();
+  private ScheduledFuture<?> pendingSessionSweep; // Guarded by lock
   private final LongSupplier nanoTime;
   private final Pipeline outgoingPipeline;
+  private final ExpirationSchedulerFactory expirationSchedulerFactory;
   private final ExpirationScheduler<SessionKey> sessionExpirationScheduler;
   private final ExpirationScheduler<Bytes> requestExpirationScheduler;
 
@@ -112,10 +118,33 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
     this.nodeBucketStorage = nodeBucketStorage;
     this.outgoingPipeline = outgoingPipeline;
     this.ipv6BindAvailable = ipv6BindAvailable;
+    this.expirationSchedulerFactory = expirationSchedulerFactory;
     this.sessionExpirationScheduler =
         expirationSchedulerFactory.create(SESSION_CLEANUP_DELAY_SECONDS, TimeUnit.SECONDS);
     this.requestExpirationScheduler =
         expirationSchedulerFactory.create(REQUEST_CLEANUP_DELAY_SECONDS, TimeUnit.SECONDS);
+  }
+
+  /** Starts the periodic check of sessions waiting for their handshake. */
+  public void start() {
+    synchronized (lock) {
+      if (pendingSessionSweep == null) {
+        pendingSessionSweep =
+            expirationSchedulerFactory.scheduleAtFixedRate(
+                this::sweepPendingSessions,
+                PENDING_SESSION_SWEEP_INTERVAL_MILLIS,
+                TimeUnit.MILLISECONDS);
+      }
+    }
+  }
+
+  public void stop() {
+    synchronized (lock) {
+      if (pendingSessionSweep != null) {
+        pendingSessionSweep.cancel(false);
+        pendingSessionSweep = null;
+      }
+    }
   }
 
   @Override
@@ -160,9 +189,6 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
               final List<NodeSession> removed = new ArrayList<>();
               final NodeSession session;
               synchronized (lock) {
-                // A session that has waited too long goes before the lookup resolves, so that a
-                // packet is never answered on one
-                enforceHandshakeWaitTimeout(removed);
                 session = getOrCreateSession(sessionKey, sessionLookup, openedByRemote, removed);
               }
               removed.forEach(this::forgetSession);
@@ -206,8 +232,9 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
 
   /**
    * Records that a session a remote node opened is waiting for its handshake. It is kept for at
-   * most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, and when more than {@link #MAX_PENDING_SESSIONS}
-   * are waiting the oldest give way. Both limits count from when the session was opened, so further
+   * most {@link #PENDING_SESSION_TIMEOUT_SECONDS}, checked every {@link
+   * #PENDING_SESSION_SWEEP_INTERVAL_MILLIS}, and when more than {@link #MAX_PENDING_SESSIONS} are
+   * waiting the oldest give way. Both limits count from when the session was opened, so further
    * packets from the remote node do not extend them. Must hold lock.
    */
   private void markWaitingForHandshake(
@@ -215,6 +242,23 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
     pendingSessions.put(sessionKey, new PendingSession(session, nanoTime.getAsLong()));
     if (pendingSessions.size() > MAX_PENDING_SESSIONS) {
       finishHandshakeWait(pendingSessions.keySet().iterator().next(), removed);
+    }
+  }
+
+  /**
+   * Runs periodically, so that sessions waiting for their handshake time out even when no further
+   * packets arrive.
+   */
+  private void sweepPendingSessions() {
+    try {
+      final List<NodeSession> removed = new ArrayList<>();
+      synchronized (lock) {
+        enforceHandshakeWaitTimeout(removed);
+      }
+      removed.forEach(this::forgetSession);
+    } catch (final RuntimeException e) {
+      // An exception would stop the periodic task, so log it and carry on
+      LOG.error("Failed to check sessions waiting for their handshake", e);
     }
   }
 
