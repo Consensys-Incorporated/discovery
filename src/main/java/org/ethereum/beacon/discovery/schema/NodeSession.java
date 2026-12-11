@@ -81,7 +81,9 @@ public class NodeSession {
   private final Random rnd;
   private final Bytes nodeId;
   private Optional<NodeRecord> nodeRecord;
-  private SessionState state = SessionState.INITIAL;
+  // Volatile so isAuthenticated() can read it without this session's monitor: NodeSessionManager
+  // reads it while holding its own lock, and must never wait for a session's monitor there
+  private volatile SessionState state = SessionState.INITIAL;
   private Bytes initiatorKey;
   private Bytes recipientKey;
   private final Map<Bytes, RequestInfo> requestIdStatuses;
@@ -418,8 +420,8 @@ public class NodeSession {
     active = false;
   }
 
-  /** If true indicates that handshake is complete */
-  public synchronized boolean isAuthenticated() {
+  /** If true indicates that handshake is complete. Does not take this session's monitor. */
+  public boolean isAuthenticated() {
     return SessionState.AUTHENTICATED.equals(state);
   }
 
@@ -548,8 +550,7 @@ public class NodeSession {
       handshakeCompleted = newStatus == SessionState.AUTHENTICATED && state != newStatus;
       this.state = newStatus;
     }
-    // Outside the monitor: the manager takes its own locks, and taking them while holding this
-    // one would invert the order it uses when it reads this session's state.
+    // Outside the monitor, so this session's monitor is not held while the manager takes its lock
     if (handshakeCompleted) {
       nodeSessionManager.onSessionAuthenticated(this);
     }

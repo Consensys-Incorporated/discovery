@@ -5,14 +5,20 @@
 package org.ethereum.beacon.discovery.pipeline.handler;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.net.Inet6Address;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
-import java.util.concurrent.Executors;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.crypto.SECP256K1.SecretKey;
 import org.apache.tuweni.units.bigints.UInt64;
@@ -23,7 +29,12 @@ import org.ethereum.beacon.discovery.crypto.DefaultSigner;
 import org.ethereum.beacon.discovery.pipeline.Envelope;
 import org.ethereum.beacon.discovery.pipeline.Field;
 import org.ethereum.beacon.discovery.pipeline.Pipeline;
+import org.ethereum.beacon.discovery.scheduler.ControlledExecutorService;
+import org.ethereum.beacon.discovery.scheduler.ControlledExecutorServiceImpl;
+import org.ethereum.beacon.discovery.scheduler.ExpirationScheduler;
 import org.ethereum.beacon.discovery.scheduler.ExpirationSchedulerFactory;
+import org.ethereum.beacon.discovery.scheduler.TimeController;
+import org.ethereum.beacon.discovery.scheduler.TimeControllerImpl;
 import org.ethereum.beacon.discovery.schema.EnrField;
 import org.ethereum.beacon.discovery.schema.IdentitySchema;
 import org.ethereum.beacon.discovery.schema.NodeRecord;
@@ -45,24 +56,13 @@ class NodeSessionManagerTest {
   private final NodeInfo homeNodeInfo = TestUtil.generateNode(9000);
   private final NodeRecord homeNodeRecord = homeNodeInfo.getNodeRecord();
   private final KBuckets nodeBucketStorage = mock(KBuckets.class);
-  private final ExpirationSchedulerFactory expirationSchedulerFactory =
-      new ExpirationSchedulerFactory(Executors.newSingleThreadScheduledExecutor());
+  private final TimeController timeController = new TimeControllerImpl();
+  // The session expiry schedulers created by the factory, in order: the first is the handler's
+  private final List<ExpirationScheduler<Object>> sessionExpirySchedulers = new ArrayList<>();
+  private final ExpirationSchedulerFactory expirationSchedulerFactory = createSchedulerFactory();
   private final Pipeline outgoingPipeline = mock(Pipeline.class);
-  private final AtomicLong nanoTime = new AtomicLong();
 
-  private final NodeSessionManager handler =
-      new NodeSessionManager(
-          new LocalNodeRecordStore(
-              homeNodeRecord,
-              new DefaultSigner(homeNodeInfo.getSecretKey()),
-              NodeRecordListener.NOOP,
-              NewAddressHandler.NOOP),
-          new DefaultSigner(STATIC_NODE_SECRET),
-          nodeBucketStorage,
-          outgoingPipeline,
-          expirationSchedulerFactory,
-          false,
-          nanoTime::get);
+  private final NodeSessionManager handler = createHandler();
 
   @AfterEach
   public void tearDown() {
@@ -265,6 +265,75 @@ class NodeSessionManagerTest {
   }
 
   @Test
+  public void shouldNotExtendExpiryOfUnauthenticatedSessionWeOpenedOnPacketsFromRemote() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForOutgoingMessage(remote);
+
+    // Anyone who knows the node id and address can send these: they must not keep it alive
+    final long step = NodeSessionManager.SESSION_CLEANUP_DELAY_SECONDS / 4;
+    for (int i = 0; i < 3; i++) {
+      advanceTimeBySeconds(step);
+      assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    }
+    advanceTimeBySeconds(NodeSessionManager.SESSION_CLEANUP_DELAY_SECONDS - 3 * step);
+
+    assertThat(handler.getSessionCount()).isZero();
+  }
+
+  @Test
+  public void shouldNotWaitForHandshakeOfSessionWeOpenedWhenRemoteReplies() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession session = lookupSessionForOutgoingMessage(remote);
+
+    // Only the lookup that creates a session can make it wait for a handshake
+    assertThat(lookupSessionForIncomingMessage(NODE_ID, remote)).isSameAs(session);
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isZero();
+
+    advanceTimeBySeconds(NodeSessionManager.PENDING_SESSION_TIMEOUT_SECONDS + 1);
+    lookupSessionForIncomingMessage(Bytes.fromHexString("0x9999"), remote);
+    assertThat(handler.getNodeSession(NODE_ID)).containsSame(session);
+  }
+
+  @Test
+  public void shouldNotDropNewerSessionWhenDroppingStaleOne() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession stale = lookupSessionForOutgoingMessage(remote);
+    handler.dropSession(stale);
+    final NodeSession current = lookupSessionForOutgoingMessage(remote);
+    assertThat(current).isNotSameAs(stale);
+
+    handler.dropSession(stale);
+
+    assertThat(lookupSessionForOutgoingMessage(remote)).isSameAs(current);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked") // clearInvocations takes generic varargs
+  public void shouldCancelExpiryOfDroppedSession() {
+    final NodeSession session = lookupSessionForOutgoingMessage(new InetSocketAddress(9000));
+    final ExpirationScheduler<Object> sessionExpiry = sessionExpirySchedulers.get(0);
+    clearInvocations(sessionExpiry);
+
+    handler.dropSession(session);
+
+    verify(sessionExpiry).cancel(any());
+  }
+
+  @Test
+  public void shouldKeepWaitingWhenStaleSessionCompletesHandshake() {
+    final InetSocketAddress remote = new InetSocketAddress(9000);
+    final NodeSession stale = lookupSessionForIncomingMessage(NODE_ID, remote);
+    handler.dropSession(stale);
+    final NodeSession current = lookupSessionForIncomingMessage(NODE_ID, remote);
+    assertThat(current).isNotSameAs(stale);
+
+    stale.setState(SessionState.AUTHENTICATED);
+
+    // The newer session under the same key is still waiting for its own handshake
+    assertThat(handler.getSessionsAwaitingHandshakeCount()).isEqualTo(1);
+  }
+
+  @Test
   public void shouldDropAllPendingSessionsAfterTimeout() {
     openSessionsFromRemoteNodes(100);
     assertThat(handler.getSessionCount()).isEqualTo(100);
@@ -275,6 +344,40 @@ class NodeSessionManagerTest {
     assertThat(handler.getSessionCount()).isEqualTo(1);
   }
 
+  @SuppressWarnings("unchecked")
+  private ExpirationSchedulerFactory createSchedulerFactory() {
+    final ExpirationSchedulerFactory factory =
+        spy(new ExpirationSchedulerFactory(controlledExecutor(timeController)));
+    doAnswer(
+            invocation -> {
+              final ExpirationScheduler<Object> scheduler =
+                  spy((ExpirationScheduler<Object>) invocation.callRealMethod());
+              if (invocation.<Long>getArgument(0)
+                  == NodeSessionManager.SESSION_CLEANUP_DELAY_SECONDS) {
+                sessionExpirySchedulers.add(scheduler);
+              }
+              return scheduler;
+            })
+        .when(factory)
+        .create(anyLong(), any(TimeUnit.class));
+    return factory;
+  }
+
+  private NodeSessionManager createHandler() {
+    return new NodeSessionManager(
+        new LocalNodeRecordStore(
+            homeNodeRecord,
+            new DefaultSigner(homeNodeInfo.getSecretKey()),
+            NodeRecordListener.NOOP,
+            NewAddressHandler.NOOP),
+        new DefaultSigner(STATIC_NODE_SECRET),
+        nodeBucketStorage,
+        outgoingPipeline,
+        expirationSchedulerFactory,
+        false,
+        () -> TimeUnit.MILLISECONDS.toNanos(timeController.getTime()));
+  }
+
   private void openSessionsFromRemoteNodes(final int count) {
     for (int i = 0; i < count; i++) {
       lookupSessionForIncomingMessage(
@@ -283,7 +386,17 @@ class NodeSessionManagerTest {
   }
 
   private void advanceTimeBySeconds(final long seconds) {
-    nanoTime.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
+    advanceTimeByMillis(TimeUnit.SECONDS.toMillis(seconds));
+  }
+
+  private void advanceTimeByMillis(final long millis) {
+    timeController.setTime(timeController.getTime() + millis);
+  }
+
+  private static ControlledExecutorService controlledExecutor(final TimeController timeController) {
+    final ControlledExecutorService executor = new ControlledExecutorServiceImpl();
+    executor.setTimeController(timeController);
+    return executor;
   }
 
   private NodeSession lookupSessionForIncomingMessage(
