@@ -20,12 +20,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import java.net.InetSocketAddress;
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.apache.tuweni.bytes.Bytes;
@@ -60,6 +64,7 @@ import org.ethereum.beacon.discovery.pipeline.info.FindNodeResponseHandler;
 import org.ethereum.beacon.discovery.pipeline.info.MultiPacketResponseHandler;
 import org.ethereum.beacon.discovery.pipeline.info.Request;
 import org.ethereum.beacon.discovery.pipeline.info.RequestInfo;
+import org.ethereum.beacon.discovery.scheduler.ExecutorScheduler;
 import org.ethereum.beacon.discovery.scheduler.ExpirationScheduler;
 import org.ethereum.beacon.discovery.scheduler.ExpirationSchedulerFactory;
 import org.ethereum.beacon.discovery.scheduler.Scheduler;
@@ -74,6 +79,7 @@ import org.ethereum.beacon.discovery.storage.NodeRecordListener;
 import org.ethereum.beacon.discovery.task.TaskStatus;
 import org.ethereum.beacon.discovery.type.Bytes12;
 import org.ethereum.beacon.discovery.type.Bytes16;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 @SuppressWarnings({"DoubleBraceInitialization"})
@@ -244,6 +250,196 @@ public class HandshakeHandlersTest {
     messagePacketHandler2.handle(envelopeAt2From1WithMessage);
     assertNull(envelopeAt2From1WithMessage.get(BAD_PACKET));
     assertNotNull(envelopeAt2From1WithMessage.get(MESSAGE));
+  }
+
+  @Test
+  public void handshakeRecordIsCheckedAgainstTheAddressItWasReceivedFrom() throws Exception {
+    final List<InetSocketAddress> sources = new ArrayList<>();
+    final AddressAccessPolicy recordingPolicy =
+        new AddressAccessPolicy() {
+          @Override
+          public boolean allow(final InetSocketAddress address) {
+            return true;
+          }
+
+          @Override
+          public boolean allow(final NodeRecord record, final InetSocketAddress source) {
+            sources.add(source);
+            return true;
+          }
+        };
+
+    final Responder responder = handshakeAtResponder(recordingPolicy, false, Optional.empty());
+
+    assertTrue(responder.session().isAuthenticated());
+    // The address the handshake came from, not the one the record advertises
+    assertThat(sources).containsExactly(RESPONDER_SEES_INITIATOR_AT);
+    assertThat(sources).doesNotContain(responder.initiatorRecord().getUdpAddress().orElseThrow());
+  }
+
+  @Test
+  public void handshakeFailsWhenTheRecordIsNotAllowedFromItsSource() throws Exception {
+    final AddressAccessPolicy rejectBySource =
+        new AddressAccessPolicy() {
+          @Override
+          public boolean allow(final InetSocketAddress address) {
+            return true;
+          }
+
+          @Override
+          public boolean allow(final NodeRecord record, final InetSocketAddress source) {
+            return false;
+          }
+        };
+
+    final Responder responder = handshakeAtResponder(rejectBySource, false, Optional.empty());
+
+    assertFalse(responder.session().isAuthenticated());
+  }
+
+  @Test
+  public void handshakeFailsWhenThePresentedRecordIsAnotherNodes() throws Exception {
+    final NodeRecord anotherNodesRecord = TestUtil.generateUnverifiedNode(30305).getNodeRecord();
+    final List<NodeRecord> checked = new ArrayList<>();
+    final AddressAccessPolicy recordingPolicy =
+        new AddressAccessPolicy() {
+          @Override
+          public boolean allow(final InetSocketAddress address) {
+            return true;
+          }
+
+          @Override
+          public boolean allow(final NodeRecord record, final InetSocketAddress source) {
+            checked.add(record);
+            return true;
+          }
+        };
+
+    // The responder already has the initiator's record, and the initiator presents another
+    // node's validly signed record as its own
+    final Responder responder =
+        handshakeAtResponder(recordingPolicy, true, Optional.of(anotherNodesRecord));
+
+    assertFalse(responder.session().isAuthenticated());
+    assertThat(checked).isEmpty();
+    assertFalse(responder.buckets().containsNode(anotherNodesRecord.getNodeId()));
+  }
+
+  private static final InetSocketAddress RESPONDER_SEES_INITIATOR_AT =
+      new InetSocketAddress("192.0.2.7", 40000);
+
+  private final ScheduledExecutorService testExecutor =
+      Executors.newSingleThreadScheduledExecutor();
+
+  @AfterEach
+  public void shutDownTestExecutor() {
+    testExecutor.shutdownNow();
+  }
+
+  private record Responder(NodeSession session, KBuckets buckets, NodeRecord initiatorRecord) {}
+
+  /**
+   * Runs a handshake from node 1 to node 2 and returns node 2's session for node 1 after node 2 has
+   * handled the handshake message, which carries the record node 1 presents. Node 2's session sees
+   * node 1 at {@link #RESPONDER_SEES_INITIATOR_AT}, which differs from the address in node 1's
+   * record.
+   *
+   * @param responderKnowsInitiator whether node 2's session already has node 1's record
+   * @param presentedRecord the record node 1 presents, if not its own
+   */
+  private Responder handshakeAtResponder(
+      final AddressAccessPolicy policyAtResponder,
+      final boolean responderKnowsInitiator,
+      final Optional<NodeRecord> presentedRecord)
+      throws Exception {
+    final NodeInfo nodePair1 = TestUtil.generateUnverifiedNode(30303);
+    final NodeRecord nodeRecord1 = nodePair1.getNodeRecord();
+    final Signer signer1 = new DefaultSigner(nodePair1.getSecretKey());
+    final NodeInfo nodePair2 = TestUtil.generateUnverifiedNode(30304);
+    final NodeRecord nodeRecord2 = nodePair2.getNodeRecord();
+    final Signer signer2 = new DefaultSigner(nodePair2.getSecretKey());
+
+    final LocalNodeRecordStore localNodeRecordStoreAt1 =
+        new LocalNodeRecordStore(
+            presentedRecord.orElse(nodeRecord1),
+            signer1,
+            NodeRecordListener.NOOP,
+            NewAddressHandler.NOOP);
+    final LocalNodeRecordStore localNodeRecordStoreAt2 =
+        new LocalNodeRecordStore(
+            nodeRecord2, signer2, NodeRecordListener.NOOP, NewAddressHandler.NOOP);
+    final ExpirationScheduler<Bytes> requestExpirationScheduler =
+        new ExpirationSchedulerFactory(testExecutor).create(60, TimeUnit.SECONDS);
+    final KBuckets bucketsAt2 =
+        new KBuckets(clock, localNodeRecordStoreAt2, new LivenessChecker(clock));
+
+    final LinkedBlockingQueue<RawPacket> outgoing1Packets = new LinkedBlockingQueue<>();
+    final NodeSession sessionAt1For2 =
+        new NodeSession(
+            nodeRecord2.getNodeId(),
+            Optional.of(nodeRecord2),
+            nodeRecord2.getUdpAddress().orElseThrow(),
+            mock(NodeSessionManager.class),
+            localNodeRecordStoreAt1,
+            signer1,
+            new KBuckets(clock, localNodeRecordStoreAt1, new LivenessChecker(clock)),
+            parcel -> outgoing1Packets.add(parcel.getPacket()),
+            rnd,
+            requestExpirationScheduler);
+    final LinkedBlockingQueue<RawPacket> outgoing2Packets = new LinkedBlockingQueue<>();
+    final NodeSession sessionAt2For1 =
+        new NodeSession(
+            nodeRecord1.getNodeId(),
+            responderKnowsInitiator ? Optional.of(nodeRecord1) : Optional.empty(),
+            RESPONDER_SEES_INITIATOR_AT,
+            mock(NodeSessionManager.class),
+            localNodeRecordStoreAt2,
+            signer2,
+            bucketsAt2,
+            parcel -> outgoing2Packets.add(parcel.getPacket()),
+            rnd,
+            requestExpirationScheduler);
+
+    final Scheduler taskScheduler = new ExecutorScheduler(testExecutor, clock::millis);
+    final Pipeline outgoingPipeline = new PipelineImpl().build();
+
+    // Node 1 sends a random packet; node 2 answers with WHOAREYOU, asking for node 1's record
+    sessionAt1For2.sendOutgoingRandom(Bytes.random(128));
+    final Bytes12 randomMessageNonce = sessionAt1For2.getLastOutboundNonce().orElseThrow();
+    outgoing1Packets.clear();
+    final WhoAreYouPacket whoAreYouPacket =
+        WhoAreYouPacket.create(
+            Header.createWhoAreYouHeader(randomMessageNonce, Bytes16.random(rnd), UInt64.ZERO));
+    sessionAt2For1.sendOutgoingWhoAreYou(whoAreYouPacket);
+
+    // Node 1 handles the WHOAREYOU and sends the handshake message with its record
+    final Envelope envelopeAt1From2 = new Envelope();
+    envelopeAt1From2.put(Field.PACKET_WHOAREYOU, whoAreYouPacket);
+    envelopeAt1From2.put(Field.SESSION, sessionAt1For2);
+    sessionAt1For2.createNextRequest(
+        new Request<Void>(
+            new CompletableFuture<>(),
+            id -> new FindNodeMessage(id, singletonList(1)),
+            new FindNodeResponseHandler(singletonList(1), ALLOW_ALL)));
+    envelopeAt1From2.put(MASKING_IV, outgoing2Packets.poll(1, TimeUnit.SECONDS).getMaskingIV());
+    new WhoAreYouPacketHandler(outgoingPipeline, taskScheduler).handle(envelopeAt1From2);
+
+    // Node 2 handles the handshake message
+    final RawPacket handshakeRawPacket = outgoing1Packets.poll(1, TimeUnit.SECONDS);
+    final Envelope envelopeAt2From1 = new Envelope();
+    envelopeAt2From1.put(
+        PACKET_HANDSHAKE,
+        (HandshakeMessagePacket) handshakeRawPacket.demaskPacket(nodeRecord2.getNodeId()));
+    envelopeAt2From1.put(SESSION, sessionAt2For1);
+    envelopeAt2From1.put(MASKING_IV, handshakeRawPacket.getMaskingIV());
+    new HandshakeMessagePacketHandler(
+            outgoingPipeline,
+            taskScheduler,
+            NODE_RECORD_FACTORY_NO_VERIFICATION,
+            mock(NodeSessionManager.class),
+            policyAtResponder)
+        .handle(envelopeAt2From1);
+    return new Responder(sessionAt2For1, bucketsAt2, nodeRecord1);
   }
 
   /**
