@@ -152,6 +152,9 @@ public class DiscoveryManagerImpl implements DiscoveryManager {
 
   @Override
   public CompletableFuture<Void> start() {
+    // Start checking pending sessions before any server is up, so their timeout applies from the
+    // first packet, even while another server is still binding
+    nodeSessionManager.start();
     incomingPipeline.build();
     outgoingPipeline.build();
     discoveryServers.forEach(
@@ -187,8 +190,16 @@ public class DiscoveryManagerImpl implements DiscoveryManager {
                 .toArray(CompletableFuture<?>[]::new))
         .thenRun(
             () ->
-                discoveryClient =
-                    new NettyDiscoveryClientImpl(outgoingMessages.asFlux(), channels));
+                discoveryClient = new NettyDiscoveryClientImpl(outgoingMessages.asFlux(), channels))
+        .whenComplete(
+            (__, error) -> {
+              // A failed start leaves nothing running. Stopping only the periodic task would be
+              // worse than leaving it: a server that bound before another failed keeps taking
+              // packets, and the sessions they open would then never time out.
+              if (error != null) {
+                stop();
+              }
+            });
   }
 
   @Override
@@ -198,6 +209,7 @@ public class DiscoveryManagerImpl implements DiscoveryManager {
       client.stop();
     }
     discoveryServers.forEach(NettyDiscoveryServer::stop);
+    nodeSessionManager.stop();
   }
 
   @Override

@@ -5,6 +5,7 @@
 package org.ethereum.beacon.discovery.scheduler;
 
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -35,15 +36,22 @@ public class ExpirationScheduler<Key> {
    */
   public void put(Key key, Runnable runnable) {
     cancel(key);
+    final CompletableFuture<ScheduledFuture<?>> self = new CompletableFuture<>();
     ScheduledFuture<?> future =
         scheduler.schedule(
             () -> {
-              runnable.run();
-              expirationTasks.remove(key);
+              try {
+                runnable.run();
+              } finally {
+                // Remove only this task, even if it threw: a newer one may have been put for the
+                // key in the meantime
+                self.thenAccept(thisTask -> expirationTasks.remove(key, thisTask));
+              }
             },
             delay,
             timeUnit);
     expirationTasks.put(key, future);
+    self.complete(future);
   }
 
   /** Cancels task for key and removes it from storage */

@@ -5,6 +5,7 @@
 package org.ethereum.beacon.discovery.scheduler;
 
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class ExpirationSchedulerFactory {
@@ -16,6 +17,12 @@ public class ExpirationSchedulerFactory {
 
   public <Key> ExpirationScheduler<Key> create(long delay, TimeUnit timeUnit) {
     return new ExpirationScheduler<>(delay, timeUnit, scheduler);
+  }
+
+  /** Runs a task every {@code period}, starting one period from now, until stopped. */
+  public ScheduledFuture<?> scheduleAtFixedRate(
+      final Runnable task, final long period, final TimeUnit timeUnit) {
+    return scheduler.scheduleAtFixedRate(task, period, period, timeUnit);
   }
 
   public void stop() {

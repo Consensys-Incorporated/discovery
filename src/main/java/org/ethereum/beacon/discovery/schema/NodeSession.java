@@ -81,7 +81,9 @@ public class NodeSession {
   private final Random rnd;
   private final Bytes nodeId;
   private Optional<NodeRecord> nodeRecord;
-  private SessionState state = SessionState.INITIAL;
+  // Volatile so isAuthenticated() can read it without this session's monitor: NodeSessionManager
+  // reads it while holding its own lock, and must never wait for a session's monitor there
+  private volatile SessionState state = SessionState.INITIAL;
   private Bytes initiatorKey;
   private Bytes recipientKey;
   private final Map<Bytes, RequestInfo> requestIdStatuses;
@@ -406,6 +408,10 @@ public class NodeSession {
     return recentOutboundNonces.contains(nonce);
   }
 
+  public synchronized boolean hasRecentOutboundNonces() {
+    return !recentOutboundNonces.isEmpty();
+  }
+
   public synchronized Optional<Bytes12> getLastOutboundNonce() {
     return lastOutboundNonce;
   }
@@ -414,8 +420,8 @@ public class NodeSession {
     active = false;
   }
 
-  /** If true indicates that handshake is complete */
-  public synchronized boolean isAuthenticated() {
+  /** If true indicates that handshake is complete. Does not take this session's monitor. */
+  public boolean isAuthenticated() {
     return SessionState.AUTHENTICATED.equals(state);
   }
 
@@ -535,10 +541,23 @@ public class NodeSession {
     return state;
   }
 
-  public synchronized void setState(final SessionState newStatus) {
-    LOG.trace(
-        () -> String.format("Switching status of node %s from %s to %s", nodeId, state, newStatus));
-    this.state = newStatus;
+  public void setState(final SessionState newStatus) {
+    // The manager is told before AUTHENTICATED is published, and outside this session's monitor so
+    // the monitor is not held while the manager takes its lock. Telling it first means it never
+    // decides a session's lifecycle from a state another thread is midway through changing: it
+    // moves this session to the normal lifecycle under its own lock, and only then does the state
+    // below become visible. Telling it afterwards would leave a window in which a handshake
+    // timeout read the old state and discarded a session that had just authenticated. The call is
+    // idempotent, so no check for a repeated transition is needed.
+    if (newStatus == SessionState.AUTHENTICATED) {
+      nodeSessionManager.onSessionAuthenticated(this);
+    }
+    synchronized (this) {
+      LOG.trace(
+          () ->
+              String.format("Switching status of node %s from %s to %s", nodeId, state, newStatus));
+      this.state = newStatus;
+    }
   }
 
   public Signer getSigner() {
