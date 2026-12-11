@@ -155,11 +155,25 @@ public class DiscoverySystemBuilder {
     return this;
   }
 
+  /**
+   * Uses a server supplied by the caller instead of one the library creates. The client sends on
+   * the server's channel and drops outgoing packets while it is not writable, so the channel should
+   * have a suitable write buffer water mark; see {@link NettyDiscoveryServer#start()}.
+   *
+   * @param discoveryServer the server
+   * @return this builder
+   */
   public DiscoverySystemBuilder discoveryServer(final NettyDiscoveryServer discoveryServer) {
     this.discoveryServers = List.of(discoveryServer);
     return this;
   }
 
+  /**
+   * As {@link #discoveryServer(NettyDiscoveryServer)}, for one server per address family.
+   *
+   * @param discoveryServers the servers
+   * @return this builder
+   */
   public DiscoverySystemBuilder discoveryServers(final NettyDiscoveryServer... discoveryServers) {
     final List<InetSocketAddress> listenAddresses =
         Arrays.stream(discoveryServers)

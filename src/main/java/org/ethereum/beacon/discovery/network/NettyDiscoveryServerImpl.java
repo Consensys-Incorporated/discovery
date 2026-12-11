@@ -80,6 +80,7 @@ public class NettyDiscoveryServerImpl implements NettyDiscoveryServer {
                 final ChannelPipeline pipeline = ch.pipeline();
                 pipeline
                     .addFirst(new LoggingHandler(LogLevel.TRACE))
+                    .addLast(new WritabilityLogger())
                     .addLast(new DatagramToEnvelope())
                     .addLast(new IncomingMessageSink(incomingPackets));
 

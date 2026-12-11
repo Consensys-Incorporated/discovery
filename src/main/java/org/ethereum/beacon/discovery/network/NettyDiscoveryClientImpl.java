@@ -54,6 +54,11 @@ public class NettyDiscoveryClientImpl implements DiscoveryClient {
                   "Dropping packet to %s because of IP version incompatibility", destination));
       return;
     }
+    if (!channel.isOpen()) {
+      LOG.trace(
+          () -> String.format("Dropping packet to %s because the channel is closed", destination));
+      return;
+    }
     if (!channel.isWritable()) {
       // The channel's outbound buffer is above its high water mark: the socket is not keeping up.
       // Queueing more would hold every further packet in memory until it can be sent, so drop it;
