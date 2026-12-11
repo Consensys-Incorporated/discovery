@@ -96,7 +96,8 @@ public class HandshakeMessagePacketHandler extends AbstractSkippingEnvelopeHandl
             session.getState());
         markHandshakeAsFailed(envelope, session);
         return;
-      } else if (!enr.map(addressAccessPolicy::allow).orElse(true)) {
+      } else if (!enr.map(r -> addressAccessPolicy.allow(r, session.getRemoteAddress()))
+          .orElse(true)) {
         LOG.trace(
             "Rejecting handshake from node {} because the ENR was disallowed: {}",
             session.getNodeRecord(),
