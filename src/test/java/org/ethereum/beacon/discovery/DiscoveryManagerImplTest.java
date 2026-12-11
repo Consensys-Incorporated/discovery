@@ -11,6 +11,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.netty.channel.socket.nio.NioDatagramChannel;
@@ -75,7 +76,7 @@ class DiscoveryManagerImplTest {
   }
 
   @Test
-  void shouldStopCheckingPendingSessionsWhenStartFails() {
+  void shouldStopEverythingWhenStartFails() {
     final IllegalStateException bindFailure = new IllegalStateException("Bind failed");
     when(server.start()).thenReturn(CompletableFuture.failedFuture(bindFailure));
 
@@ -83,6 +84,9 @@ class DiscoveryManagerImplTest {
 
     assertThatThrownBy(started::join).hasCauseReference(bindFailure);
     assertThat(periodicTasks).isNotEmpty().allMatch(ScheduledFuture::isCancelled);
+    // A server that bound before another failed must not be left taking packets: the check of
+    // sessions waiting for a handshake has stopped, so the sessions they open would never time out
+    verify(server).stop();
   }
 
   private ExpirationSchedulerFactory createSchedulerFactory() {

@@ -193,9 +193,11 @@ public class DiscoveryManagerImpl implements DiscoveryManager {
                 discoveryClient = new NettyDiscoveryClientImpl(outgoingMessages.asFlux(), channels))
         .whenComplete(
             (__, error) -> {
-              // A failed start leaves no periodic task behind
+              // A failed start leaves nothing running. Stopping only the periodic task would be
+              // worse than leaving it: a server that bound before another failed keeps taking
+              // packets, and the sessions they open would then never time out.
               if (error != null) {
-                nodeSessionManager.stop();
+                stop();
               }
             });
   }

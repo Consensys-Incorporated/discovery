@@ -297,21 +297,20 @@ public class NodeSessionManager extends AbstractSkippingEnvelopeHandler {
   }
 
   /**
-   * Called for a session that has stopped waiting: it is kept if its handshake completed, and
-   * deleted otherwise. Must hold lock.
+   * Deletes a session that has stopped waiting, because it waited too long or gave way to a newer
+   * one. Only membership of {@link #pendingSessions} is consulted, and that is maintained under
+   * lock, so a session's state is never read while another thread is changing it: a session whose
+   * handshake completes leaves the wait in {@link #onSessionAuthenticated}, before it publishes
+   * AUTHENTICATED. Must hold lock.
    */
   private void finishHandshakeWait(final SessionKey sessionKey, final List<NodeSession> removed) {
-    final NodeSession session = pendingSessions.get(sessionKey).session();
-    if (session.isAuthenticated()) {
-      startNormalLifecycle(sessionKey, session);
-    } else {
-      deleteSession(sessionKey, session, removed);
-    }
+    deleteSession(sessionKey, pendingSessions.get(sessionKey).session(), removed);
   }
 
   /**
-   * Called when a session completes its handshake, so that a session a remote node opened stops
-   * waiting at that moment rather than when a later packet happens to arrive for it.
+   * Called by a session as its handshake completes, and before it publishes AUTHENTICATED, so that
+   * a session a remote node opened stops waiting at that moment rather than when a later packet
+   * happens to arrive for it. Idempotent.
    */
   // Identity comparison is intentional: only this instance should stop waiting, not a replacement
   // that could compare equal.

@@ -542,17 +542,21 @@ public class NodeSession {
   }
 
   public void setState(final SessionState newStatus) {
-    final boolean handshakeCompleted;
+    // The manager is told before AUTHENTICATED is published, and outside this session's monitor so
+    // the monitor is not held while the manager takes its lock. Telling it first means it never
+    // decides a session's lifecycle from a state another thread is midway through changing: it
+    // moves this session to the normal lifecycle under its own lock, and only then does the state
+    // below become visible. Telling it afterwards would leave a window in which a handshake
+    // timeout read the old state and discarded a session that had just authenticated. The call is
+    // idempotent, so no check for a repeated transition is needed.
+    if (newStatus == SessionState.AUTHENTICATED) {
+      nodeSessionManager.onSessionAuthenticated(this);
+    }
     synchronized (this) {
       LOG.trace(
           () ->
               String.format("Switching status of node %s from %s to %s", nodeId, state, newStatus));
-      handshakeCompleted = newStatus == SessionState.AUTHENTICATED && state != newStatus;
       this.state = newStatus;
-    }
-    // Outside the monitor, so this session's monitor is not held while the manager takes its lock
-    if (handshakeCompleted) {
-      nodeSessionManager.onSessionAuthenticated(this);
     }
   }
 
